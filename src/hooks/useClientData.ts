@@ -1,7 +1,7 @@
 /**
  * Importations React et dépendances pour useClientData
  */
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 // Importations des composants React Native
 import { Alert, Platform } from 'react-native';
 // Importation du sélecteur de documents pour l'import/export
@@ -283,8 +283,8 @@ export const useClientData = ({
     handleImportPress().catch(() => {});
   }, [handleImportPress]);
 
-  // Retour du hook avec tous les états et fonctions d'import/export
-  return {
+  // Retour du hook mémoïsé pour stabiliser la référence entre rendus
+  return useMemo(() => ({
     // États du hook (pour monitoring et UI)
     loading, // État de chargement général
     isImporting, // True pendant l'import
@@ -296,5 +296,13 @@ export const useClientData = ({
     handleImportPress, // Import direct (avec gestion d'erreur)
     triggerExport, // Déclencheur d'export (sans gestion d'erreur)
     triggerImport, // Déclencheur d'import (sans gestion d'erreur)
-  };
+  }), [
+    loading,
+    isImporting,
+    isExporting,
+    handleExportPress,
+    handleImportPress,
+    triggerExport,
+    triggerImport,
+  ]);
 };

@@ -1,11 +1,11 @@
 /**
  * Importations React et dépendances pour useClientActions
  */
-import { useCallback } from 'react';
+import { useCallback, useMemo } from 'react';
 // Importation des alertes React Native pour les notifications utilisateur
 import { Alert } from 'react-native';
-// Importation du hook de base de données
-import { useDatabase } from './useDatabase';
+// Importation du type de retour du hook de base de données
+import type { UseDatabaseReturn } from './useDatabase';
 // Importations des types TypeScript pour le typage strict
 import type {
   ClientWithRelations,
@@ -24,10 +24,13 @@ import {
 
 /**
  * Interface définissant les paramètres du hook useClientActions
- * Ce hook nécessite des callbacks pour communiquer avec l'état global de l'application
+ * Ce hook réutilise les connexions mainDb/archiveDb déjà ouvertes par App
+ * et reçoit des callbacks pour communiquer avec l'état global
  */
 interface UseClientActionsParams {
   activeDatabase: DatabaseName; // Base de données active ('main' ou 'archive')
+  mainDb: UseDatabaseReturn; // Connexion unique à la base principale
+  archiveDb: UseDatabaseReturn; // Connexion unique à la base archives
   onLoadClients: () => Promise<void>; // Fonction pour recharger la liste des clients
   onSetFormVisible: (visible: boolean) => void; // Contrôle la visibilité du modal de formulaire
   onSetFormInitialValues: (values: ClientFormValues | null) => void; // Définit les valeurs initiales du formulaire
@@ -39,10 +42,12 @@ interface UseClientActionsParams {
 /**
  * Hook personnalisé useClientActions - Gestion des actions utilisateur sur les clients
  * Fournit toutes les fonctions nécessaires pour créer, modifier, supprimer et archiver des clients
- * Gère la communication avec les bases de données et l'état global de l'application
+ * Réutilise les connexions SQLite uniques injectées depuis App
  */
 export const useClientActions = ({
   activeDatabase,
+  mainDb,
+  archiveDb,
   onLoadClients,
   onSetFormVisible,
   onSetFormInitialValues,
@@ -50,11 +55,7 @@ export const useClientActions = ({
   onSetPendingScrollClientId,
   onSetShouldRestoreScroll,
 }: UseClientActionsParams) => {
-  // Initialisation des hooks de base de données pour les deux bases
-  const mainDb = useDatabase({ databaseName: 'main' });
-  const archiveDb = useDatabase({ databaseName: 'archive' });
-
-  // Sélection de la base active selon le paramètre
+  // Sélection de la base active selon le paramètre (aucune nouvelle connexion ouverte)
   const activeDb = activeDatabase === 'main' ? mainDb : archiveDb;
 
   // Extraction des méthodes de la base active
@@ -66,10 +67,63 @@ export const useClientActions = ({
     isReady,
   } = activeDb;
 
-  // États et méthodes supplémentaires pour l'archivage
-  const mainDbReady = mainDb.isReady; // État de préparation de la base principale
-  const archiveFromMain = mainDb.archiveClient; // Fonction pour archiver depuis la base principale
-  const unarchiveFromArchive = archiveDb.unarchiveClient; // Fonction pour désarchiver depuis les archives
+  // États de préparation des deux bases pour les transferts (archivage / désarchivage)
+  const mainDbReady = mainDb.isReady;
+  const archiveDbReady = archiveDb.isReady;
+  const {
+    assertNoDuplicate: assertNoMainDuplicate,
+    createClient: createInMain,
+    deleteClient: deleteFromMain,
+  } = mainDb;
+  const {
+    assertNoDuplicate: assertNoArchiveDuplicate,
+    createClient: createInArchive,
+    deleteClient: deleteFromArchive,
+  } = archiveDb;
+
+  /**
+   * Transfère une cliente entre deux bases déjà ouvertes avec rollback si la suppression échoue.
+   * Évite tout appel open() supplémentaire qui réinitialiserait les verrous SQLite.
+   */
+  const transferClient = useCallback(async (
+    sourceDelete: (id: number) => Promise<void>,
+    targetAssertNoDuplicate: (nom: string, page: number) => Promise<void>,
+    targetCreate: UseDatabaseReturn['createClient'],
+    targetDelete: (id: number) => Promise<void>,
+    client: ClientWithRelations,
+    successMessage: string,
+    errorMessage: string,
+  ): Promise<void> => {
+    let insertedClientId: number | null = null;
+    try {
+      await targetAssertNoDuplicate(client.nom, client.page);
+      insertedClientId = await targetCreate({
+        nom: client.nom,
+        page: client.page,
+        note: client.note,
+        montantTotal: client.montantTotal,
+        montantRestant: client.montantRestant,
+        dateAjout: client.dateAjout,
+        statut: client.statut,
+        frais: client.frais,
+        telephones: client.telephones,
+      });
+      await sourceDelete(client.id);
+      Alert.alert('Succès', successMessage);
+    } catch (err: unknown) {
+      if (insertedClientId !== null) {
+        try {
+          await targetDelete(insertedClientId);
+        } catch (rollbackErr) {
+          console.error('Erreur rollback transfert cliente', rollbackErr);
+        }
+      }
+      console.error('Erreur transfert cliente', err);
+      const message = err instanceof Error ? err.message : errorMessage;
+      Alert.alert('Erreur', message);
+      throw err;
+    }
+  }, []);
 
   /**
    * Gestionnaire pour basculer le statut d'un client (terminé/en cours)
@@ -132,8 +186,8 @@ export const useClientActions = ({
   }, [deleteDbClient, isReady, onLoadClients, onSetShouldRestoreScroll]);
 
   const handleArchiveClient = useCallback((client: ClientWithRelations) => {
-    if (!mainDbReady) {
-      Alert.alert('Erreur', "La base de donn\u00E9es principale n'est pas pr\u00EAte.");
+    if (!mainDbReady || !archiveDbReady) {
+      Alert.alert('Erreur', 'Les bases de donn\u00E9es ne sont pas pr\u00EAtes.');
       return;
     }
 
@@ -147,7 +201,15 @@ export const useClientActions = ({
           style: 'default',
           onPress: async () => {
             try {
-              await archiveFromMain(client.id, client);
+              await transferClient(
+                deleteFromMain,
+                assertNoArchiveDuplicate,
+                createInArchive,
+                deleteFromArchive,
+                client,
+                `${client.nom} a été archivée.`,
+                "Impossible d'archiver la cliente.",
+              );
               await onLoadClients();
             } catch (error) {
               console.error('Erreur archivage', error);
@@ -156,11 +218,20 @@ export const useClientActions = ({
         },
       ],
     );
-  }, [archiveFromMain, onLoadClients, mainDbReady]);
+  }, [
+    mainDbReady,
+    archiveDbReady,
+    transferClient,
+    deleteFromMain,
+    assertNoArchiveDuplicate,
+    createInArchive,
+    deleteFromArchive,
+    onLoadClients,
+  ]);
 
   const handleUnarchiveClient = useCallback((client: ClientWithRelations) => {
-    if (!archiveDb.isReady) {
-      Alert.alert('Erreur', "La base de donn\u00E9es archive n'est pas pr\u00EAte.");
+    if (!archiveDbReady || !mainDbReady) {
+      Alert.alert('Erreur', 'Les bases de donn\u00E9es ne sont pas pr\u00EAtes.');
       return;
     }
 
@@ -174,7 +245,15 @@ export const useClientActions = ({
           style: 'default',
           onPress: async () => {
             try {
-              await unarchiveFromArchive(client.id, client);
+              await transferClient(
+                deleteFromArchive,
+                assertNoMainDuplicate,
+                createInMain,
+                deleteFromMain,
+                client,
+                `${client.nom} a été désarchivée.`,
+                'Impossible de désarchiver la cliente.',
+              );
               await onLoadClients();
             } catch (error) {
               console.error('Erreur d\u00E9sarchivage', error);
@@ -183,7 +262,16 @@ export const useClientActions = ({
         },
       ],
     );
-  }, [archiveDb.isReady, onLoadClients, unarchiveFromArchive]);
+  }, [
+    archiveDbReady,
+    mainDbReady,
+    transferClient,
+    deleteFromArchive,
+    assertNoMainDuplicate,
+    createInMain,
+    deleteFromMain,
+    onLoadClients,
+  ]);
 
   const handleCreateClient = useCallback(() => {
     onSetShouldRestoreScroll(true);
@@ -295,8 +383,8 @@ export const useClientActions = ({
     onSetFormInitialValues(null);
   }, [onSetFormVisible, onSetFormInitialValues]);
 
-  // Retour du hook avec toutes les fonctions d'actions sur les clients
-  return {
+  // Retour du hook mémoïsé avec toutes les fonctions d'actions sur les clients
+  return useMemo(() => ({
     handleToggleStatus, // Basculer le statut d'un client
     handleDeleteClient, // Supprimer un client avec confirmation
     handleArchiveClient, // Archiver un client (depuis la base principale)
@@ -305,7 +393,16 @@ export const useClientActions = ({
     handleEditClient, // Ouvrir le formulaire d'édition
     handleSubmitClientForm, // Soumettre le formulaire (création/modification)
     handleCloseForm, // Fermer le formulaire
-  };
+  }), [
+    handleToggleStatus,
+    handleDeleteClient,
+    handleArchiveClient,
+    handleUnarchiveClient,
+    handleCreateClient,
+    handleEditClient,
+    handleSubmitClientForm,
+    handleCloseForm,
+  ]);
 };
 
 export type UseClientActionsReturn = ReturnType<typeof useClientActions>;

@@ -119,8 +119,8 @@ export const useAppState = (): UseAppStateReturn => {
     setManualDarkMode(value ? true : value === false ? false : null);
   }, []);
 
-  // Retour du hook avec tous les états, valeurs calculées et fonctions
-  return {
+  // Retour du hook mémoïsé pour stabiliser la référence entre rendus
+  return useMemo(() => ({
     // États bruts de l'application (valeurs stockées)
     manualDarkMode, // État du thème manuel
     clients, // Liste des clients
@@ -143,5 +143,15 @@ export const useAppState = (): UseAppStateReturn => {
 
     // Gestionnaires d'événements (handlers métier)
     handleToggleTheme, // Gestionnaire unifié de changement de thème
-  };
+  }), [
+    manualDarkMode,
+    clients,
+    formVisible,
+    formInitialValues,
+    formSubmitting,
+    activeDatabase,
+    isDarkMode,
+    palette,
+    handleToggleTheme,
+  ]);
 };

@@ -1,9 +1,7 @@
 /**
  * Importations React et dépendances pour useDatabase
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
-// Importation des alertes React Native pour les notifications utilisateur
-import { Alert } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 // Importation de QuickSQLite pour la gestion de base de données
 import { open, type QuickSQLiteConnection } from 'react-native-quick-sqlite';
 
@@ -350,121 +348,24 @@ export const useDatabase = (params?: UseDatabaseParams) => {
     await db.executeAsync('DELETE FROM clients');
   }, [requireDb]);
 
-  const checkDuplicateInDb = async (db: QuickSQLiteConnection, client: ClientWithRelations) => {
+  /**
+   * Vérifie qu'aucune cliente avec le même nom ou numéro de page n'existe déjà dans cette base.
+   * Permet de valider un transfert entre bases sans ouvrir de nouvelle connexion SQLite.
+   */
+  const assertNoDuplicate = useCallback(async (nom: string, page: number): Promise<void> => {
+    const db = requireDb();
     const duplicateResult = (await db.executeAsync(
-      `SELECT id FROM clients WHERE nom = ? OR page = ? LIMIT 1`,
-      [client.nom, client.page],
+      'SELECT id FROM clients WHERE nom = ? OR page = ? LIMIT 1',
+      [nom, page],
     )) as ExecuteResult;
 
     if (duplicateResult.rows && duplicateResult.rows.length > 0) {
       throw new Error('Une cliente avec le même nom ou numéro de page existe déjà dans la base cible.');
     }
-  };
-
-  const archiveClient = useCallback(async (
-    clientId: number,
-    clientData: ClientWithRelations,
-  ): Promise<void> => {
-    const sourceDb = requireDb();
-
-    try {
-      const archiveDb = open({ name: 'monprojet_archive.db' });
-      ensureSchema(archiveDb);
-      await checkDuplicateInDb(archiveDb, clientData);
-
-      const insertResult = await archiveDb.executeAsync(
-        `INSERT INTO clients (nom, page, note, montant_total, montant_restant, date_ajout, statut)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          clientData.nom,
-          clientData.page,
-          clientData.note,
-          clientData.montantTotal,
-          clientData.montantRestant,
-          clientData.dateAjout,
-          clientData.statut ? 1 : 0,
-        ],
-      );
-
-      const newClientId = Number(insertResult.insertId);
-
-      for (const fee of clientData.frais) {
-        await archiveDb.executeAsync(
-          'INSERT INTO frais (client_id, type, montant) VALUES (?, ?, ?)',
-          [newClientId, fee.type, fee.montant],
-        );
-      }
-
-      for (const phone of clientData.telephones) {
-        await archiveDb.executeAsync(
-          'INSERT INTO telephones (client_id, numero) VALUES (?, ?)',
-          [newClientId, phone.numero],
-        );
-      }
-
-      await sourceDb.executeAsync('DELETE FROM clients WHERE id = ?', [clientId]);
-      Alert.alert('Succès', `${clientData.nom} a été archivée.`);
-    } catch (err: unknown) {
-      console.error('Erreur archiveClient', err);
-      const message = err instanceof Error ? err.message : "Impossible d'archiver le client.";
-      Alert.alert('Erreur', message);
-      throw err;
-    }
   }, [requireDb]);
 
-  const unarchiveClient = useCallback(async (
-    clientId: number,
-    clientData: ClientWithRelations,
-  ): Promise<void> => {
-    const sourceDb = requireDb();
-
-    try {
-      const mainDb = open({ name: 'monprojet.db' });
-      ensureSchema(mainDb);
-      await checkDuplicateInDb(mainDb, clientData);
-
-      const insertResult = await mainDb.executeAsync(
-        `INSERT INTO clients (nom, page, note, montant_total, montant_restant, date_ajout, statut)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          clientData.nom,
-          clientData.page,
-          clientData.note,
-          clientData.montantTotal,
-          clientData.montantRestant,
-          clientData.dateAjout,
-          clientData.statut ? 1 : 0,
-        ],
-      );
-
-      const newClientId = Number(insertResult.insertId);
-
-      for (const fee of clientData.frais) {
-        await mainDb.executeAsync(
-          'INSERT INTO frais (client_id, type, montant) VALUES (?, ?, ?)',
-          [newClientId, fee.type, fee.montant],
-        );
-      }
-
-      for (const phone of clientData.telephones) {
-        await mainDb.executeAsync(
-          'INSERT INTO telephones (client_id, numero) VALUES (?, ?)',
-          [newClientId, phone.numero],
-        );
-      }
-
-      await sourceDb.executeAsync('DELETE FROM clients WHERE id = ?', [clientId]);
-      Alert.alert('Succès', `${clientData.nom} a été désarchivée.`);
-    } catch (err: unknown) {
-      console.error('Erreur unarchiveClient', err);
-      const message = err instanceof Error ? err.message : "Impossible de désarchiver le client.";
-      Alert.alert('Erreur', message);
-      throw err;
-    }
-  }, [requireDb]);
-
-  // Retour du hook avec toutes les fonctions de base de données et états
-  return {
+  // Retour du hook mémoïsé avec toutes les fonctions de base de données et états
+  return useMemo(() => ({
     // Opérations CRUD de base
     loadClients,     // Charger tous les clients avec leurs relations
     createClient,    // Créer un nouveau client
@@ -474,15 +375,22 @@ export const useDatabase = (params?: UseDatabaseParams) => {
     // Opérations spéciales
     toggleClientStatus, // Basculer le statut d'un client
     clearAllData,       // Vider complètement la base de données
-
-    // Gestion des archives
-    archiveClient,      // Archiver un client (depuis DB principale vers archives)
-    unarchiveClient,    // Désarchiver un client (depuis archives vers DB principale)
+    assertNoDuplicate,  // Vérifier l'unicité (nom / page) avant transfert entre bases
 
     // États de la connexion
     isReady, // True quand la base de données est prête
     error,   // Erreur éventuelle lors de l'initialisation
-  };
+  }), [
+    loadClients,
+    createClient,
+    updateClient,
+    deleteClient,
+    toggleClientStatus,
+    clearAllData,
+    assertNoDuplicate,
+    isReady,
+    error,
+  ]);
 };
 
 export type UseDatabaseReturn = ReturnType<typeof useDatabase>;

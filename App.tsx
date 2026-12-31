@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
 } from 'react';
 // Importations des composants React Native pour l'interface utilisateur
 import {
@@ -45,12 +46,28 @@ import type {
 function App(): React.JSX.Element {
   // Hook pour gérer l'état global de l'application (thème, base active, etc.)
   const appState = useAppState();
+  const {
+    activeDatabase,
+    clients,
+    formVisible,
+    formInitialValues,
+    formSubmitting,
+    isDarkMode,
+    manualDarkMode,
+    palette,
+    setClients,
+    setFormVisible,
+    setFormInitialValues,
+    setFormSubmitting,
+    setActiveDatabase,
+    handleToggleTheme,
+  } = appState;
 
-  // Initialisation des hooks de base de données pour les deux bases
+  // Initialisation unique des deux connexions SQLite (partagées avec useClientActions)
   const mainDb = useDatabase({ databaseName: 'main' });
   const archiveDb = useDatabase({ databaseName: 'archive' });
   // Sélection de la base active selon l'état de l'application
-  const activeDb = appState.activeDatabase === 'main' ? mainDb : archiveDb;
+  const activeDb = activeDatabase === 'main' ? mainDb : archiveDb;
 
   // Extraction des méthodes et états de la base active
   const {
@@ -64,14 +81,12 @@ function App(): React.JSX.Element {
   const mainDbReady = mainDb.isReady;
   const archiveDbReady = archiveDb.isReady;
 
-
-
   // Hook pour gérer les filtres et recherches sur les clients
-  const clientFilters = useClientFilters({ clients: appState.clients });
+  const clientFilters = useClientFilters({ clients });
 
   // Hook pour gérer le défilement intelligent (restauration de position après actions)
   const smartScroll = useSmartScroll({
-    clients: appState.clients,
+    clients,
     filteredClients: clientFilters.filteredClients,
     searchFilteredClients: clientFilters.searchFilteredClients,
     searchQuery: clientFilters.searchQuery,
@@ -80,76 +95,111 @@ function App(): React.JSX.Element {
     setStatusFilter: clientFilters.setStatusFilter,
   });
 
+  // Référence stable pour briser la dépendance circulaire entre useClientData et loadClients
+  const loadClientsRef = useRef<() => Promise<void>>(async () => {});
+  const loadRequestIdRef = useRef(0);
+  const reloadClients = useCallback(() => loadClientsRef.current(), []);
+
   // Hook pour gérer les opérations de données des clients (import/export)
   const clientData = useClientData({
-    clients: appState.clients,
+    clients,
     isReady,
     createClient: createDbClient,
     clearAllData: clearDbAllData,
-    onLoadClients: () => Promise.resolve(), // Placeholder, sera mis à jour plus tard
+    onLoadClients: reloadClients,
   });
+  const {
+    setLoading,
+    triggerExport,
+    triggerImport,
+    isExporting,
+    isImporting,
+  } = clientData;
 
   /**
    * Fonction pour charger les clients depuis la base de données active
-   * Gère les états de chargement et les erreurs
+   * Ne dépend que de références stables pour éviter toute boucle de re-rendu
    */
   const loadClients = useCallback(async () => {
     if (!isReady) {
       return;
     }
 
-    clientData.setLoading(true);
+    const requestId = ++loadRequestIdRef.current;
+    setLoading(true);
     try {
       const data = await loadDbClients();
-      appState.setClients(data);
+      if (requestId === loadRequestIdRef.current) {
+        setClients(data);
+      }
     } catch (error) {
+      if (requestId !== loadRequestIdRef.current) {
+        return;
+      }
       console.error('Erreur lors du chargement des clientes', error);
       const message = error instanceof Error && error.message
         ? error.message
         : 'Impossible de charger les clientes.';
       Alert.alert('Erreur', message);
     } finally {
-      clientData.setLoading(false);
+      if (requestId === loadRequestIdRef.current) {
+        setLoading(false);
+      }
     }
-  }, [isReady, loadDbClients, clientData, appState]);
+  }, [isReady, loadDbClients, setClients, setLoading]);
+
+  // Synchronise la référence utilisée par useClientData après un import JSON
+  useEffect(() => {
+    loadClientsRef.current = loadClients;
+  }, [loadClients]);
 
   // Hook pour gérer les actions sur les clients (création, édition, suppression, archivage)
   const clientActions = useClientActions({
-    activeDatabase: appState.activeDatabase,
+    activeDatabase,
+    mainDb,
+    archiveDb,
     onLoadClients: loadClients,
-    onSetFormVisible: appState.setFormVisible,
-    onSetFormInitialValues: appState.setFormInitialValues,
-    onSetFormSubmitting: appState.setFormSubmitting,
+    onSetFormVisible: setFormVisible,
+    onSetFormInitialValues: setFormInitialValues,
+    onSetFormSubmitting: setFormSubmitting,
     onSetPendingScrollClientId: smartScroll.setPendingScrollClientId,
     onSetShouldRestoreScroll: smartScroll.setShouldRestoreScroll,
   });
+  const {
+    handleToggleStatus,
+    handleEditClient,
+    handleDeleteClient,
+    handleArchiveClient,
+    handleUnarchiveClient,
+    handleCreateClient,
+    handleSubmitClientForm,
+    handleCloseForm,
+  } = clientActions;
 
   /**
-   * Effet pour initialiser l'application au montage
-   * Gère les erreurs de base de données et charge les clients
+   * Effet pour initialiser l'application au montage et lors du changement de base
+   * Gère les erreurs de base de données et charge les clients sans boucle infinie
    */
   useEffect(() => {
     if (dbError) {
       console.error("Erreur d'initialisation SQLite", dbError);
       Alert.alert('Erreur', "Impossible d'initialiser la base de donn\u00E9es.");
-      appState.setClients([]);
-      clientData.setLoading(false);
+      setClients([]);
+      setLoading(false);
       return;
     }
 
     loadClients().catch(() => {});
-  }, [dbError, loadClients, clientData, appState]);
-
-
+  }, [dbError, loadClients, setClients, setLoading]);
 
   /**
    * Composant mémorisé pour afficher le message quand la liste est vide
    * Affiche un message différent selon qu'il y a des clients filtrés ou non
    */
   const listEmptyComponent = useMemo(() => {
-    const totalClients = appState.clients.length;
+    const totalClients = clients.length;
     const filteredCount = clientFilters.filteredClientsCount;
-    const textSecondaryColor = appState.palette.textSecondary;
+    const textSecondaryColor = palette.textSecondary;
 
     return (
       <View style={styles.listEmpty}>
@@ -160,20 +210,20 @@ function App(): React.JSX.Element {
         )}
       </View>
     );
-  }, [appState.clients.length, clientFilters.filteredClientsCount, appState.palette.textSecondary]);
+  }, [clients.length, clientFilters.filteredClientsCount, palette.textSecondary]);
 
   /**
    * Gestionnaire pour changer de base de données
    * Réinitialise les clients et met à jour la base active
    */
   const handleSelectDatabase = useCallback((dbName: DatabaseName) => {
-    if (dbName === appState.activeDatabase) {
+    if (dbName === activeDatabase) {
       return;
     }
-    clientData.setLoading(true);
-    appState.setClients([]);
-    appState.setActiveDatabase(dbName);
-  }, [appState, clientData]);
+    setLoading(true);
+    setClients([]);
+    setActiveDatabase(dbName);
+  }, [activeDatabase, setLoading, setClients, setActiveDatabase]);
 
   /**
    * Fonction de rendu pour chaque élément de la FlatList
@@ -182,15 +232,23 @@ function App(): React.JSX.Element {
   const renderClient = useCallback(({ item }: { item: ClientWithRelations }) => (
     <ClientCard
       client={item}
-      palette={appState.palette}
-      onToggleStatus={clientActions.handleToggleStatus}
-      onEdit={clientActions.handleEditClient}
-      onDelete={clientActions.handleDeleteClient}
-      activeDatabase={appState.activeDatabase}
-      onArchive={clientActions.handleArchiveClient}
-      onUnarchive={clientActions.handleUnarchiveClient}
+      palette={palette}
+      onToggleStatus={handleToggleStatus}
+      onEdit={handleEditClient}
+      onDelete={handleDeleteClient}
+      activeDatabase={activeDatabase}
+      onArchive={handleArchiveClient}
+      onUnarchive={handleUnarchiveClient}
     />
-  ), [appState.activeDatabase, clientActions, appState.palette]);
+  ), [
+    activeDatabase,
+    palette,
+    handleToggleStatus,
+    handleEditClient,
+    handleDeleteClient,
+    handleArchiveClient,
+    handleUnarchiveClient,
+  ]);
 
   // Structure JSX de rendu de l'application
   return (
@@ -198,18 +256,18 @@ function App(): React.JSX.Element {
     <SafeAreaProvider>
       {/* Configuration de la barre de statut selon le thème */}
       <StatusBar
-        barStyle={appState.isDarkMode ? 'light-content' : 'dark-content'}
+        barStyle={isDarkMode ? 'light-content' : 'dark-content'}
         backgroundColor="transparent"
         translucent
       />
       {/* Conteneur principal avec fond dynamique */}
-      <SafeAreaView style={[styles.container, { backgroundColor: appState.palette.background }]}>
+      <SafeAreaView style={[styles.container, { backgroundColor: palette.background }]}>
         {/* Effet visuel de lueur en arrière-plan */}
         <View style={styles.glow} />
 
         {/* Composant de contrôles principaux (recherche, filtres, thème, etc.) */}
         <AppControls
-          activeDatabase={appState.activeDatabase}
+          activeDatabase={activeDatabase}
           mainReady={mainDbReady}
           archiveReady={archiveDbReady}
           onSelectDatabase={handleSelectDatabase}
@@ -220,15 +278,15 @@ function App(): React.JSX.Element {
           statusCounts={clientFilters.statusCounts}
           isSortAscending={clientFilters.isSortAscending}
           onToggleSort={() => clientFilters.setIsSortAscending(!clientFilters.isSortAscending)}
-          onExport={clientData.triggerExport}
-          onImport={clientData.triggerImport}
-          isExporting={clientData.isExporting}
-          isImporting={clientData.isImporting}
-          clientsCount={appState.clients.length}
-          isDark={appState.manualDarkMode}
-          systemIsDark={appState.isDarkMode}
-          onToggleTheme={appState.handleToggleTheme}
-          palette={appState.palette}
+          onExport={triggerExport}
+          onImport={triggerImport}
+          isExporting={isExporting}
+          isImporting={isImporting}
+          clientsCount={clients.length}
+          isDark={manualDarkMode}
+          systemIsDark={isDarkMode}
+          onToggleTheme={handleToggleTheme}
+          palette={palette}
         />
 
         {/* Liste déroulante des clients avec défilement intelligent */}
@@ -249,19 +307,19 @@ function App(): React.JSX.Element {
 
         {/* Bouton flottant pour ajouter un nouveau client */}
         <FloatingActionButton
-          onPress={clientActions.handleCreateClient}
-          palette={appState.palette}
+          onPress={handleCreateClient}
+          palette={palette}
           accessibilityLabel="Ajouter une cliente"
         />
       </SafeAreaView>
       {/* Modal pour créer/éditer un client */}
       <ClientFormModal
-        visible={appState.formVisible}
-        palette={appState.palette}
-        initialValues={appState.formInitialValues}
-        onClose={clientActions.handleCloseForm}
-        onSubmit={clientActions.handleSubmitClientForm}
-        submitting={appState.formSubmitting}
+        visible={formVisible}
+        palette={palette}
+        initialValues={formInitialValues}
+        onClose={handleCloseForm}
+        onSubmit={handleSubmitClientForm}
+        submitting={formSubmitting}
       />
     </SafeAreaProvider>
   );
